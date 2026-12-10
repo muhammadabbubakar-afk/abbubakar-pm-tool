@@ -1,0 +1,101 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null && request.auth.token.email != null;
+    }
+    function userEmail() {
+      return request.auth.token.email.lower();
+    }
+    function workspacePath(workspaceId) {
+      return /databases/$(database)/documents/workspaces/$(workspaceId);
+    }
+    function workspaceExists(workspaceId) {
+      return exists(workspacePath(workspaceId));
+    }
+    function isOwner(workspaceId) {
+      return signedIn() && workspaceExists(workspaceId)
+        && get(workspacePath(workspaceId)).data.ownerUid == request.auth.uid;
+    }
+    function isMember(workspaceId) {
+      return signedIn() && workspaceExists(workspaceId)
+        && (isOwner(workspaceId)
+          || userEmail() in get(workspacePath(workspaceId)).data.memberEmails);
+    }
+    function memberRole(workspaceId) {
+      return get(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(userEmail())).data.role;
+    }
+    function canEditWorkspace(workspaceId) {
+      return isMember(workspaceId)
+        && (isOwner(workspaceId)
+          || memberRole(workspaceId) in ['admin', 'project_manager', 'contributor']);
+    }
+    function canManageMembers(workspaceId) {
+      return isOwner(workspaceId)
+        || (isMember(workspaceId) && memberRole(workspaceId) == 'admin');
+    }
+
+    match /users/{userId}/{document=**} {
+      allow read, write: if signedIn() && request.auth.uid == userId;
+    }
+
+    match /workspaces/{workspaceId} {
+      allow create: if signedIn()
+        && request.auth.uid == workspaceId
+        && request.resource.data.ownerUid == request.auth.uid
+        && userEmail() in request.resource.data.memberEmails;
+      allow get: if signedIn()
+        && (workspaceId == request.auth.uid
+          || resource.data.ownerUid == request.auth.uid
+          || userEmail() in resource.data.memberEmails);
+      allow list: if signedIn() && userEmail() in resource.data.memberEmails;
+      allow update: if (
+          canEditWorkspace(workspaceId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['updatedAt'])
+        ) || (
+          canManageMembers(workspaceId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberEmails', 'updatedAt'])
+        ) || isOwner(workspaceId);
+      allow delete: if isOwner(workspaceId);
+
+      match /members/{memberEmail} {
+        allow read: if canManageMembers(workspaceId)
+          || (signedIn() && userEmail() == memberEmail && isMember(workspaceId));
+        allow create, update, delete: if canManageMembers(workspaceId);
+      }
+
+      // Each signed-in member may register/update only their own browser push token.
+      // Tokens are never readable by other client users; the scheduled Admin SDK job reads them.
+      match /notificationTokens/{userId} {
+        allow get: if signedIn() && isMember(workspaceId)
+          && request.auth.uid == userId;
+        allow list: if false;
+        allow create, update: if signedIn() && isMember(workspaceId)
+          && request.auth.uid == userId
+          && request.resource.data.keys().hasOnly(['uid', 'email', 'token', 'updatedAt'])
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.token is string
+          && request.resource.data.token.size() > 20;
+        allow delete: if signedIn() && isMember(workspaceId)
+          && request.auth.uid == userId;
+      }
+
+      match /projects/{documentId} {
+        allow read: if isMember(workspaceId);
+        allow create, update, delete: if canEditWorkspace(workspaceId);
+      }
+      match /tasks/{documentId} {
+        allow read: if isMember(workspaceId);
+        allow create, update, delete: if canEditWorkspace(workspaceId);
+      }
+      match /meetings/{documentId} {
+        allow read: if isMember(workspaceId);
+        allow create, update, delete: if canEditWorkspace(workspaceId);
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
