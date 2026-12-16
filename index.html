@@ -270,7 +270,7 @@ main{max-width:1800px;padding:22px clamp(17px,2vw,32px)}.top{margin-bottom:17px}
 <script>
 const DB='taskpilot_pro_v2',NOTIFIED='taskpilot_pro_notified_v2';let db=loadDB(),activeView='dashboard';
 function loadDB(){try{let x=JSON.parse(localStorage.getItem(DB)||'{}');return {projects:Array.isArray(x.projects)?x.projects:[],tasks:Array.isArray(x.tasks)?x.tasks.map(t=>({...t,dependsOn:Array.isArray(t.dependsOn)?t.dependsOn:[]})):[],meetings:Array.isArray(x.meetings)?x.meetings:[]}}catch{return {projects:[],tasks:[],meetings:[]}}}
-let firebaseApp,auth,firestore,messaging=null,currentUser=null,cloudReady=false,cloudWriteQueue=Promise.resolve(),isApplyingCloud=false;
+let firebaseApp,auth,firestore,messaging=null,currentUser=null,cloudReady=false,cloudWriteQueue=Promise.resolve(),isApplyingCloud=false,pendingCloudWrites=0;
 const VAPID_PUBLIC_KEY="BLLB_hUDVIb073Pldji2vUaewr_PxgWS4y2RkhdBbjkAlKBqEYCetGYbbaDp7E28mFHHwt9zfiVluscz5Xnl0nY";
 let workspaceId=null,workspaceRole='viewer',workspaceMembers=[],cloudUnsubscribers=[],cloudBase={projects:{},tasks:{},meetings:{}};
 const firebaseConfig={
@@ -305,7 +305,20 @@ async function writeCollection(name,items){
  cloudBase[name]=next;
 }
 async function persistWorkspace(data){await Promise.all([writeCollection('projects',data.projects),writeCollection('tasks',data.tasks),writeCollection('meetings',data.meetings)]);await firestore.collection('workspaces').doc(workspaceId).set({updatedAt:firebase.firestore.FieldValue.serverTimestamp()},{merge:true})}
-function save(){localStorage.setItem(DB,JSON.stringify(db));if(currentUser&&cloudReady&&!isApplyingCloud){if(!canEditWorkspace()){toastMsg('Your workspace role is read-only.');return}const payload=normalizeData(db);cloudWriteQueue=cloudWriteQueue.then(()=>persistWorkspace(payload)).then(()=>setCloudStatus('Synced',true)).catch(err=>{console.error('Cloud save failed:',err);setCloudStatus('Sync error');toastMsg('Cloud sync failed: '+firebaseErrorMessage(err))})}}
+function save(){
+ localStorage.setItem(DB,JSON.stringify(db));
+ if(currentUser&&!cloudReady&&!isApplyingCloud){setCloudStatus('Waiting for cloud connection');toastMsg('Changes are stored locally but not yet confirmed in the shared cloud workspace. Please wait for sync and try again.');return Promise.resolve(false)}
+ if(currentUser&&cloudReady&&!isApplyingCloud){
+  if(!canEditWorkspace()){toastMsg('Your workspace role is read-only.');return Promise.resolve(false)}
+  const payload=normalizeData(db);pendingCloudWrites++;setCloudStatus('Saving…');
+  const write=cloudWriteQueue.then(()=>persistWorkspace(payload));
+  cloudWriteQueue=write.catch(()=>{});
+  return write.then(()=>{setCloudStatus(pendingCloudWrites>1?'Saving…':'Shared workspace · Synced',true);return true}).catch(err=>{console.error('Cloud save failed:',err);setCloudStatus('Sync error');toastMsg('Cloud sync failed: '+firebaseErrorMessage(err));return false}).finally(()=>{pendingCloudWrites=Math.max(0,pendingCloudWrites-1);if(!pendingCloudWrites&&cloudReady)setCloudStatus('Shared workspace · Synced',true)});
+ }
+ return Promise.resolve(true);
+}
+// Prevent accidental refresh/close while a shared-workspace write is still pending.
+window.addEventListener('beforeunload',e=>{if(pendingCloudWrites>0){e.preventDefault();e.returnValue='Your changes are still syncing. Please wait before leaving this page.';return e.returnValue}});
 async function findOrCreateWorkspace(user){
  const email=(user.email||'').trim().toLowerCase();if(!email)throw new Error('A verified email account is required for team workspace access.');
  const wsCol=firestore.collection('workspaces');
@@ -328,13 +341,13 @@ async function loadCloudWorkspace(user){
  const [p,t,m,workspaceSnap]=await Promise.all([root.collection('projects').get(),root.collection('tasks').get(),root.collection('meetings').get(),root.get()]);
  db=normalizeData({projects:p.docs.map(d=>d.data()),tasks:t.docs.map(d=>d.data()),meetings:m.docs.map(d=>d.data()),teamGroups:workspaceSnap.exists?(workspaceSnap.data().teamGroups||[]):[],teamDirectory:workspaceSnap.exists?(workspaceSnap.data().teamDirectory||[]):[]});cloudBase={projects:mapById(db.projects),tasks:mapById(db.tasks),meetings:mapById(db.meetings)};localStorage.setItem(DB,JSON.stringify(db));render();applyRoleUI();
  cloudUnsubscribers.forEach(unsub=>unsub());cloudUnsubscribers=[];const parts={projects:null,tasks:null,meetings:null};const names=['projects','tasks','meetings'];
- names.forEach(name=>{const unsub=root.collection(name).onSnapshot(snap=>{parts[name]=snap.docs.map(d=>d.data());if(names.every(n=>parts[n]!==null)){isApplyingCloud=true;db=normalizeData({projects:parts.projects,tasks:parts.tasks,meetings:parts.meetings,teamGroups:db.teamGroups||[],teamDirectory:db.teamDirectory||[]});cloudBase={projects:mapById(db.projects),tasks:mapById(db.tasks),meetings:mapById(db.meetings)};localStorage.setItem(DB,JSON.stringify(db));render();isApplyingCloud=false;setCloudStatus('Synced',true)}},err=>{console.error('Live sync error:',err);setCloudStatus('Sync error');toastMsg('Live sync error: '+firebaseErrorMessage(err))});cloudUnsubscribers.push(unsub)});
+ names.forEach(name=>{const unsub=root.collection(name).onSnapshot(snap=>{parts[name]=snap.docs.map(d=>d.data());if(names.every(n=>parts[n]!==null)&&pendingCloudWrites===0){isApplyingCloud=true;db=normalizeData({projects:parts.projects,tasks:parts.tasks,meetings:parts.meetings,teamGroups:db.teamGroups||[],teamDirectory:db.teamDirectory||[]});cloudBase={projects:mapById(db.projects),tasks:mapById(db.tasks),meetings:mapById(db.meetings)};localStorage.setItem(DB,JSON.stringify(db));render();isApplyingCloud=false;setCloudStatus('Synced',true)}},err=>{console.error('Live sync error:',err);setCloudStatus('Sync error');toastMsg('Live sync error: '+firebaseErrorMessage(err))});cloudUnsubscribers.push(unsub)});
  await loadTeamMembers();
  const teamGroupsUnsub=root.onSnapshot(doc=>{
    if(!doc.exists)return;
    const latest=Array.isArray(doc.data().teamGroups)?doc.data().teamGroups:[];
    const latestDirectory=Array.isArray(doc.data().teamDirectory)?doc.data().teamDirectory:[];
-   if(JSON.stringify(latest)!==JSON.stringify(db.teamGroups||[])||JSON.stringify(latestDirectory)!==JSON.stringify(db.teamDirectory||[])){
+   if(pendingCloudWrites===0&&(JSON.stringify(latest)!==JSON.stringify(db.teamGroups||[])||JSON.stringify(latestDirectory)!==JSON.stringify(db.teamDirectory||[]))){
      db.teamGroups=latest;db.teamDirectory=latestDirectory;
      localStorage.setItem(DB,JSON.stringify(db));
      renderTeamGroups();
@@ -389,8 +402,9 @@ async function persistTeamGroups(){
  db.teamGroups=[...new Set((db.teamGroups||[]).map(x=>String(x).trim()).filter(Boolean))].sort((a,b)=>a.localeCompare(b));
  db.teamDirectory=teamDirectory().filter(x=>db.teamGroups.includes(x.name));
  localStorage.setItem(DB,JSON.stringify(db));
- if(currentUser&&workspaceId&&cloudReady){try{await firestore.collection('workspaces').doc(workspaceId).set({teamGroups:db.teamGroups,teamDirectory:db.teamDirectory,teamGroupsUpdatedAt:firebase.firestore.FieldValue.serverTimestamp()},{merge:true});setCloudStatus('Synced',true)}catch(e){console.error(e);toastMsg('Team directory saved locally, but cloud sync failed: '+firebaseErrorMessage(e))}}
- renderTeamGroups();render();
+ if(currentUser&&!cloudReady){setCloudStatus('Waiting for cloud connection');toastMsg('Employee/team changes are stored locally but cloud is not ready. Please wait for sync.');return false}
+ if(currentUser&&workspaceId&&cloudReady){pendingCloudWrites++;setCloudStatus('Saving…');try{await firestore.collection('workspaces').doc(workspaceId).set({teamGroups:db.teamGroups,teamDirectory:db.teamDirectory,teamGroupsUpdatedAt:firebase.firestore.FieldValue.serverTimestamp()},{merge:true});setCloudStatus('Shared workspace · Synced',true)}catch(e){console.error(e);setCloudStatus('Sync error');toastMsg('Team directory cloud sync failed: '+firebaseErrorMessage(e));return false}finally{pendingCloudWrites=Math.max(0,pendingCloudWrites-1);if(!pendingCloudWrites&&cloudReady)setCloudStatus('Shared workspace · Synced',true)}}
+ renderTeamGroups();render();return true;
 }
 function addTeamPerson(index){
  if(!canManageTeam())return;const team=db.teamGroups[index];if(!team)return;
@@ -702,7 +716,7 @@ function openMeeting(m=null){if(!db.projects.length){alert('Create a project fir
 function editMeeting(id){let m=db.meetings.find(x=>x.id===id);if(m)openMeeting(m)}
 meetingForm.onsubmit=e=>{e.preventDefault();let id=meetingId.value,old=db.meetings.find(x=>x.id===id),m={id:id||uid(),projectId:mProject.value,date:mDate.value,time:mTime.value,reminderAt:new Date(mDate.value+'T'+mTime.value).getTime(),reminderSentAt:old?.reminderSentAt||null, type:mType.value,participants:mParticipants.value.trim(),participantsEmployeeIds:(mParticipants.dataset.employeeIds||'').split(',').filter(Boolean),agenda:mAgenda.value.trim(),notes:mNotes.value.trim(),decisions:mDecisions.value.trim(),actions:old?.actions||[],createdAt:old?.createdAt||Date.now()};if(old)db.meetings=db.meetings.map(x=>x.id===id?m:x);else db.meetings.push(m);selectedMeetingId=m.id;meetingProjectFilter.value=m.projectId;save();closeModal('meetingModal');render();toastMsg('Meeting saved')};
 function openAction(mid,aid=null){let m=db.meetings.find(x=>x.id===mid);if(!m)return;let a=(m.actions||[]).find(x=>x.id===aid);actionForm.reset();actionMeetingId.value=mid;actionId.value=aid||'';actionModalTitle.textContent=a?'Edit action point':'Add action point';aTitle.value=a?.title||'';aAssignee.value=a?.assignee||'';aAssignee.dataset.employeeId=a?.assigneeEmployeeId||'';aDue.value=a?.due||'';aStatus.value=a?.status||'pending';aRevised.value=a?.revisedDue||'';aNotes.value=a?.notes||'';openModal('actionModal')}
-actionForm.onsubmit=e=>{e.preventDefault();let m=db.meetings.find(x=>x.id===actionMeetingId.value);if(!m)return;let id=actionId.value,old=(m.actions||[]).find(x=>x.id===id),a={id:id||uid(),title:aTitle.value.trim(),assignee:aAssignee.value.trim(),assigneeEmployeeId:aAssignee.dataset.employeeId||old?.assigneeEmployeeId||'',assigneeTeam:allDirectoryMembers().find(x=>normalizeEmployeeId(x.employeeId)===normalizeEmployeeId(aAssignee.dataset.employeeId||old?.assigneeEmployeeId))?.team||old?.assigneeTeam||'',due:aDue.value,status:aStatus.value,revisedDue:aRevised.value,notes:aNotes.value.trim(),originMeetingId:old?.originMeetingId||null,createdAt:old?.createdAt||Date.now()};m.actions=m.actions||[];if(old)m.actions=m.actions.map(x=>x.id===id?a:x);else m.actions.push(a);save();closeModal('actionModal');render();toastMsg('Action point saved')};
+actionForm.onsubmit=async e=>{e.preventDefault();let m=db.meetings.find(x=>x.id===actionMeetingId.value);if(!m)return;let id=actionId.value,old=(m.actions||[]).find(x=>x.id===id),a={id:id||uid(),title:aTitle.value.trim(),assignee:aAssignee.value.trim(),assigneeEmployeeId:aAssignee.dataset.employeeId||old?.assigneeEmployeeId||'',assigneeTeam:allDirectoryMembers().find(x=>normalizeEmployeeId(x.employeeId)===normalizeEmployeeId(aAssignee.dataset.employeeId||old?.assigneeEmployeeId))?.team||old?.assigneeTeam||'',due:aDue.value,status:aStatus.value,revisedDue:aRevised.value,notes:aNotes.value.trim(),originMeetingId:old?.originMeetingId||null,createdAt:old?.createdAt||Date.now()};m.actions=m.actions||[];if(old)m.actions=m.actions.map(x=>x.id===id?a:x);else m.actions.push(a);const saveButton=actionForm.querySelector('button[type=submit], .btn.primary');if(saveButton){saveButton.disabled=true;saveButton.textContent='Saving…'}try{const synced=await save();if(!synced){if(saveButton){saveButton.disabled=false;saveButton.textContent='Save action point'}return}closeModal('actionModal');render();toastMsg('Action point saved and synced successfully')}finally{if(saveButton){saveButton.disabled=false;saveButton.textContent='Save action point'}}};
 function deleteAction(mid,aid){let m=db.meetings.find(x=>x.id===mid);if(m&&confirm('Delete this action point?')){m.actions=(m.actions||[]).filter(a=>a.id!==aid);save();render()}}
 function deleteMeeting(id){let m=db.meetings.find(x=>x.id===id);if(m&&confirm('Delete this meeting and its report?')){db.meetings=db.meetings.filter(x=>x.id!==id);selectedMeetingId=null;save();render();toastMsg('Meeting deleted')}}
 function carryAction(mid,aid){let m=db.meetings.find(x=>x.id===mid),a=m?.actions?.find(x=>x.id===aid);if(!m||!a||a.status==='completed')return;let d=prompt('Enter the date of the follow-up meeting (YYYY-MM-DD):',a.revisedDue||a.due);if(!d)return;if(!/^\d{4}-\d{2}-\d{2}$/.test(d)||isNaN(date(d)?.getTime())){alert('Please enter a valid date in YYYY-MM-DD format.');return}let follow=db.meetings.find(x=>x.projectId===m.projectId&&x.date===d);if(!follow){follow={id:uid(),projectId:m.projectId,date:d,type:'Follow-up',participants:m.participants||'',agenda:'Follow-up on carried-forward action points',notes:'',decisions:'',actions:[],createdAt:Date.now()};db.meetings.push(follow)}a.status='carried';a.revisedDue=d;a.carriedToMeetingId=follow.id;follow.actions.push({id:uid(),title:a.title,assignee:a.assignee,due:a.due,revisedDue:d,status:'pending',notes:'Carried forward from meeting on '+fmt(m.date),originMeetingId:m.id,createdAt:Date.now()});selectedMeetingId=follow.id;meetingProjectFilter.value=m.projectId;save();render();toastMsg('Action carried forward to follow-up meeting')}
